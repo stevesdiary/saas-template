@@ -83,3 +83,52 @@ describe('tenant scoping', () => {
     expect(response.statusCode).toBe(401);
   });
 });
+
+describe('refresh token rotation + reuse detection', () => {
+  async function registerFresh() {
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const response = await app.inject({
+      method: 'POST',
+      url: '/api/v1/auth/register',
+      payload: {
+        email: `family-${suffix}@example.com`,
+        password: 'a-strong-password',
+        fullName: 'Family Test',
+        tenantName: `Family ${suffix}`,
+        tenantSlug: `family-${suffix}`,
+      },
+    });
+    expect(response.statusCode).toBe(201);
+    return response.json().refreshToken as string;
+  }
+
+  const refresh = (refreshToken: string) =>
+    app.inject({ method: 'POST', url: '/api/v1/auth/refresh', payload: { refreshToken } });
+
+  it('rotates a valid refresh token', async () => {
+    const original = await registerFresh();
+    const response = await refresh(original);
+    expect(response.statusCode).toBe(200);
+    expect(response.json().refreshToken).not.toBe(original);
+  });
+
+  it('revokes the whole family when a rotated token is replayed', async () => {
+    const original = await registerFresh();
+
+    // Legitimate rotation: original is now revoked, rotated is live.
+    const rotatedToken = (await refresh(original)).json().refreshToken as string;
+
+    // Replay the already-rotated original token: reuse detected.
+    const replay = await refresh(original);
+    expect(replay.statusCode).toBe(401);
+
+    // The whole family is revoked, so the previously-live rotated token is dead too.
+    const afterReuse = await refresh(rotatedToken);
+    expect(afterReuse.statusCode).toBe(401);
+  });
+
+  it('rejects an unknown refresh token', async () => {
+    const response = await refresh('not-a-real-token');
+    expect(response.statusCode).toBe(401);
+  });
+});

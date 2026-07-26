@@ -61,15 +61,23 @@ export const memberships = pgTable(
 );
 
 // ── Refresh tokens (rotating; store hash only) ───────────────────────────
-export const refreshTokens = pgTable('refresh_tokens', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
-  tokenHash: varchar('token_hash', { length: 128 }).notNull().unique(),
-  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
-  revokedAt: timestamp('revoked_at', { withTimezone: true }),
-  replacedByHash: varchar('replaced_by_hash', { length: 128 }),
-  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
-});
+// Every token carries a familyId shared across a rotation chain. Replaying a
+// token that was already rotated (revoked) signals theft, so the whole family
+// is revoked at once. See AuthService.refresh.
+export const refreshTokens = pgTable(
+  'refresh_tokens',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+    familyId: uuid('family_id').notNull().defaultRandom(),
+    tokenHash: varchar('token_hash', { length: 128 }).notNull().unique(),
+    expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+    revokedAt: timestamp('revoked_at', { withTimezone: true }),
+    replacedByHash: varchar('replaced_by_hash', { length: 128 }),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index('refresh_tokens_family_idx').on(t.familyId)],
+);
 
 // ── Payments ─────────────────────────────────────────────────────────────
 export const paymentStatus = pgEnum('payment_status', ['pending', 'success', 'failed', 'abandoned']);

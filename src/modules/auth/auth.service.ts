@@ -1,5 +1,5 @@
 // src/modules/auth/auth.service.ts
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import argon2 from 'argon2';
 import { and, eq, isNull } from 'drizzle-orm';
 import type { FastifyInstance } from 'fastify';
@@ -88,18 +88,30 @@ export class AuthService {
   async refresh(rawToken: string) {
     const tokenHash = hashToken(rawToken);
     const stored = await db.query.refreshTokens.findFirst({
-      where: and(eq(refreshTokens.tokenHash, tokenHash), isNull(refreshTokens.revokedAt)),
+      where: eq(refreshTokens.tokenHash, tokenHash),
     });
 
-    if (!stored || stored.expiresAt < new Date()) {
+    if (!stored) throw new UnauthorizedError('Invalid refresh token');
+
+    // Reuse detection: a token that was already rotated (revoked) is being
+    // replayed. That means either the legitimate client and an attacker both
+    // hold copies, so we cannot trust the session. Revoke the entire family to
+    // force re-authentication, invalidating any tokens the attacker minted.
+    if (stored.revokedAt) {
+      await db
+        .update(refreshTokens)
+        .set({ revokedAt: new Date() })
+        .where(and(eq(refreshTokens.familyId, stored.familyId), isNull(refreshTokens.revokedAt)));
+      throw new UnauthorizedError('Refresh token reuse detected');
+    }
+
+    if (stored.expiresAt < new Date()) {
       throw new UnauthorizedError('Invalid refresh token');
     }
 
     const user = await db.query.users.findFirst({ where: eq(users.id, stored.userId) });
     if (!user || !user.isActive) throw new UnauthorizedError('Invalid refresh token');
 
-    // Reuse detection would go here: if a revoked token is replayed,
-    // revoke the whole family. TODO: implement token families if needed.
     const membership = await db
       .select({ tenantId: memberships.tenantId, role: memberships.role, slug: tenants.slug })
       .from(memberships)
@@ -112,6 +124,7 @@ export class AuthService {
     const result = await this.issueTokens(
       { sub: user.id, tenantId: target.tenantId, role: target.role as MemberRole },
       { user, tenant: { id: target.tenantId, slug: target.slug } },
+      stored.familyId,
     );
 
     await db
@@ -129,12 +142,16 @@ export class AuthService {
       .where(eq(refreshTokens.tokenHash, hashToken(rawToken)));
   }
 
+  // familyId ties a rotation chain together. New logins/registrations start a
+  // fresh family; refreshes carry the existing family forward so reuse of any
+  // link can revoke the whole chain.
   private async issueTokens(
     payload: AccessTokenPayload,
     context: {
       user: { id: string; email: string; fullName: string };
       tenant: { id: string; slug: string };
     },
+    familyId: string = randomUUID(),
   ) {
     const accessToken = this.app.jwt.sign(payload);
     const refreshToken = randomBytes(48).toString('base64url');
@@ -142,6 +159,7 @@ export class AuthService {
 
     await db.insert(refreshTokens).values({
       userId: payload.sub,
+      familyId,
       tokenHash: hashToken(refreshToken),
       expiresAt,
     });
