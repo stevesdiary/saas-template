@@ -12,6 +12,12 @@ import type { LoginInput, RegisterInput } from './auth.schemas.js';
 
 const hashToken = (token: string): string => createHash('sha256').update(token).digest('hex');
 
+// The db handle or a transaction handle. issueTokens must run on the caller's
+// transaction when there is one (register), otherwise the refresh-token insert
+// runs on a separate pooled connection that cannot see the not-yet-committed
+// user row and trips the user_id foreign key.
+type DbExecutor = typeof db | Parameters<Parameters<typeof db.transaction>[0]>[0];
+
 export class AuthService {
   constructor(private readonly app: FastifyInstance) {}
 
@@ -41,6 +47,8 @@ export class AuthService {
       return this.issueTokens(
         { sub: user.id, tenantId: tenant.id, role: 'owner' },
         { user, tenant: { id: tenant.id, slug: tenant.slug } },
+        undefined,
+        tx,
       );
     });
   }
@@ -152,12 +160,13 @@ export class AuthService {
       tenant: { id: string; slug: string };
     },
     familyId: string = randomUUID(),
+    executor: DbExecutor = db,
   ) {
     const accessToken = this.app.jwt.sign(payload);
     const refreshToken = randomBytes(48).toString('base64url');
     const expiresAt = new Date(Date.now() + env.JWT_REFRESH_TTL_DAYS * 24 * 60 * 60 * 1000);
 
-    await db.insert(refreshTokens).values({
+    await executor.insert(refreshTokens).values({
       userId: payload.sub,
       familyId,
       tokenHash: hashToken(refreshToken),
